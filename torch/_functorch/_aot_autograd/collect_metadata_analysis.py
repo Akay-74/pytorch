@@ -18,6 +18,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 import torch.utils._pytree as pytree
 from torch import Tensor
+from torch._C import _functionalization
 from torch._guards import detect_fake_mode
 from torch._library.opaque_object import is_custom_class
 from torch._logging import getArtifactLogger
@@ -200,6 +201,34 @@ def coerce_tangent_and_suggest_memory_format(
 #   to pass in as tangents into the backward.
 #   Specifically, aliased outputs from the forward get regenerated, and don't participate
 #   in the compiled backward function.
+def _strip_base_view_metas(
+    view_meta_sequence: ViewMetaSequence, base: object
+) -> ViewMetaSequence | None:
+    # The runtime replays an aliased output's ViewMeta sequence on top of its
+    # regenerated base. Under functionalization, an in-place view op on the
+    # base (e.g. c.t_()) is recorded as a ViewMeta of the base itself, and a
+    # view of the base inherits that ViewMeta at the front of its own
+    # sequence. The base we replay on already carries those steps, so strip
+    # them; replaying them again would apply them twice.
+    if not isinstance(base, FunctionalTensor) or not torch._is_functional_tensor(
+        base.elem
+    ):
+        return view_meta_sequence
+    base_sequence = _functionalization.get_view_meta_sequence(base.elem)
+    if not base_sequence:
+        return view_meta_sequence
+    sequence = view_meta_sequence.sequence
+    if len(sequence) <= len(base_sequence) or any(
+        a is not b for a, b in zip(sequence[: len(base_sequence)], base_sequence)
+    ):
+        # The chains don't line up; fall back to regenerating the alias
+        # without the ViewMeta sequence.
+        return None
+    return ViewMetaSequence._from_parts(
+        sequence[len(base_sequence) :], view_meta_sequence.metadata
+    )
+
+
 def run_functionalized_fw_and_collect_metadata(
     f: Callable[..., Any],
     *,
@@ -760,6 +789,14 @@ from a multi-output view call"
             ):
                 if isinstance(o, FunctionalTensor):
                     view_meta_sequence = ViewMetaSequence(o)
+                    if output_type is not OutputType.alias_of_input:
+                        view_meta_sequence = _strip_base_view_metas(
+                            view_meta_sequence,
+                            flat_f_outs[base_idx]
+                            if output_type
+                            is OutputType.alias_of_intermediate_base_is_user_output
+                            else intermediate_bases[base_idx],
+                        )
 
             requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
             requires_grad_for_backward = requires_grad and (

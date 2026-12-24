@@ -2109,6 +2109,36 @@ def forward(self, arg0_1, arg1_1):
             sum(y).sum().backward()
             self.assertEqual(x_ref.grad, x.grad)
 
+    @parametrize("case", ["base_and_view", "two_views", "view_of_view"])
+    def test_output_aliases_intermediate_after_inplace_view(self, case):
+        # After an in-place view op like c.t_(), a view of c starts its
+        # ViewMeta chain with the t_ that c already carries. Regenerating the
+        # view from c must not apply that step a second time.
+        def fn(a):
+            c = a * 2
+            c.t_()
+            c.add_(1)
+            if case == "base_and_view":
+                return c, c.t()
+            if case == "two_views":
+                return c.t(), c[0]
+            v = c[0]
+            return c, v, v[1:]
+
+        for shape in ((3, 4), (4, 4)):
+            x_ref = torch.randn(*shape, requires_grad=True)
+            x = x_ref.detach().clone().requires_grad_(True)
+            y_ref = fn(x_ref)
+            y = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+            self.assertEqual(len(y_ref), len(y))
+            for r, o in zip(y_ref, y):
+                self.assertEqual(r, o)
+                self.assertEqual(r.stride(), o.stride())
+
+            sum(r.sum() * (i + 1) for i, r in enumerate(y_ref)).backward()
+            sum(o.sum() * (i + 1) for i, o in enumerate(y)).backward()
+            self.assertEqual(x_ref.grad, x.grad)
+
     def test_input_mutation_storage_resize_up(self):
         def f(a):
             torch.ops.inductor.resize_storage_bytes_(a, 32)
