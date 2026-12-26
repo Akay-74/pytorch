@@ -238,9 +238,24 @@ class CppCSEVariable(CSEVariable):
 
 
 class CppPrinter(_CppPrinter):
+    # Set while printing an expression with simplify=False, so that nested
+    # doprint() calls (e.g. from _print_FloorDiv) don't simplify its args.
+    _no_simplify = False
+
     def doprint(self, expr, *, simplify: bool = True, p=True):
+        if not simplify and not self._no_simplify:
+            self._no_simplify = True
+            try:
+                return super().doprint(expr)
+            finally:
+                self._no_simplify = False
         # TODO: why are people passing strings to the printer here :think:
-        if simplify and isinstance(expr, sympy.Expr) and hasattr(V.graph, "sizevars"):
+        if (
+            simplify
+            and not self._no_simplify
+            and isinstance(expr, sympy.Expr)
+            and hasattr(V.graph, "sizevars")
+        ):
             expr = V.graph.sizevars.simplify(expr)
         return super().doprint(expr)
 

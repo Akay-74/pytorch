@@ -9753,6 +9753,36 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         for inputs in (example_inputs, make_inputs(5, 2)):
             self.assertEqual(compiled(*inputs), model(*inputs))
 
+    def test_input_codegen_solves_stride_symbol_from_bound_symbols(self):
+        # Like test_input_codegen_solves_symbol_from_bound_symbols, but a stride
+        # of a non-contiguous input is solved as a FloorDiv whose divisor holds
+        # a replaced symbol. Its args must not be simplified when printed, or the
+        # solution refers to a symbol that is only declared later.
+        class Model(torch.nn.Module):
+            def forward(self, a, b, w):
+                pa = torch.nn.functional.pad(a, (1, 1, 1, 1), value=0.0)
+                pb = torch.nn.functional.pad(b, (1, 1, 1, 1), value=1.0)
+                x = torch.cat([pa, pb[:, :, :, 1::2]], dim=1).unsqueeze(-1)
+                return torch.nn.functional.relu(
+                    torch.nn.functional.conv3d(x, w, stride=2, padding=1)
+                )
+
+        def make_strided(shape):
+            buf = torch.randn(*shape[:-1], shape[-1] * 2 + 1, device=self.device)
+            return buf[..., 1::2]
+
+        model = Model()
+        example_inputs = (
+            make_strided((4, 4, 2, 2)),
+            make_strided((4, 2, 2, 6)),
+            make_strided((1, 6, 3, 3, 3)),
+        )
+        dynamic_shapes = tuple((Dim.AUTO,) * t.dim() for t in example_inputs)
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
     @common_utils.parametrize("mark_unbacked", (True, False))
     def test_unbacked_equals_input_size_runtime_assertion(self, mark_unbacked: bool):
         # This test checks the unbacked symint runtime assertions, for the following cases:
